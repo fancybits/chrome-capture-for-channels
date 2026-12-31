@@ -109,6 +109,43 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+// Spectrum counts open streams with per-stream "aegis" tokens. Its player sends
+// a DELETE for the token on beforeunload, but page.close() skips that event, so
+// each tune kept counting against the account limit until it expired. Fire the
+// event while the tab is still alive and wait for the DELETE to be answered.
+async function releaseSpectrumStream(page) {
+  const isRelease = request => request.method() === 'DELETE' && /[?&]aegis=/.test(request.url())
+  const answered = page.waitForResponse(res => isRelease(res.request()), {timeout: 2500}).catch(() => null)
+  const sent = page.waitForRequest(isRelease, {timeout: 700}).catch(() => null)
+  await page.evaluate(() => {
+    document.querySelectorAll('video').forEach(v => v.pause())
+    window.dispatchEvent(new Event('beforeunload'))
+  })
+  if (!(await sent)) return 'no stream token to release'
+  const response = await answered
+  return response ? `released, HTTP ${response.status()}` : 'release sent, no answer'
+}
+
+// Close a tab, letting Spectrum release its stream first. Safe to call more than
+// once for the same page; every caller waits for the same close.
+const closingPages = new Map()
+function closePage(page, url) {
+  if (!closingPages.has(page)) {
+    const closing = (async () => {
+      if (url && url.includes('watch.spectrum.net') && !page.isClosed()) {
+        const result = await Promise.race([
+          releaseSpectrumStream(page).catch(e => `release failed: ${e.message}`),
+          delay(3000).then(() => 'release timed out'),
+        ])
+        console.log('spectrum stream:', result, url)
+      }
+      await page.close().catch(() => {})
+    })().finally(() => closingPages.delete(page))
+    closingPages.set(page, closing)
+  }
+  return closingPages.get(page)
+}
+
 var currentBrowser, dataDir, lastPage
 const getCurrentBrowser = async () => {
   if (!currentBrowser || !currentBrowser.isConnected()) {
@@ -378,7 +415,11 @@ async function main() {
       return newPage
     }
 
-    var browser, page
+    // Let Spectrum tabs that are still closing release their stream first, so
+    // they don't count against the account limit.
+    if (u && u.includes('watch.spectrum.net')) await Promise.all(closingPages.values())
+
+    var browser, page, stream
     try {
       browser = await getCurrentBrowser()
       page = await setupPage(browser)
@@ -389,7 +430,7 @@ async function main() {
     }
 
     try {
-      const stream = await getStream(page, {
+      stream = await getStream(page, {
         video: true,
         audio: true,
         videoBitsPerSecond: encodingParams.videoBitsPerSecond,
@@ -423,25 +464,25 @@ async function main() {
       req.on('close', async err => {
         console.log('received close event on request')
         stream.destroy()
-        await page.close()
+        await closePage(page, u)
         console.log('finished', u)
       })
 
       res.on('error', async err => {
         console.log('error on response:', err)
         stream.destroy()
-        await page.close()
+        await closePage(page, u)
       })
 
       res.on('finish', async err => {
         console.log('Response finished')
         stream.destroy()
-        await page.close()
+        await closePage(page, u)
       })
     } catch (e) {
       console.log('failed to start stream', u, e)
       res.status(500).send(`failed to start stream: ${e}`)
-      await page.close()
+      await closePage(page, u)
       return
     }
 
@@ -566,6 +607,27 @@ async function main() {
             element.msRequestFullscreen()
           }
         })
+
+        // Wait for playback, or for Spectrum to refuse it because the account has
+        // too many streams open. innerText only includes rendered text, so a
+        // hidden dialog template doesn't count.
+        const outcome = await page.waitForFunction(
+          () => {
+            if (/Maximum Video Streams|WVS-1005/i.test(document.body?.innerText ?? '')) return 'refused'
+            const playing = [...document.querySelectorAll('video')].some(v => !v.paused && v.currentTime > 1.5)
+            return playing && 'playing'
+          },
+          {timeout: 20000, polling: 200}
+        )
+        if ((await outcome.jsonValue()) === 'refused') {
+          // The response has already started, so cut it off rather than let the
+          // client record the error message.
+          console.log('SPECTRUM MAX STREAMS: Spectrum refused playback, too many streams open (WVS-1005)', u)
+          stream.destroy()
+          res.destroy()
+          await closePage(page, u)
+          return
+        }
       } catch (e) {
         console.log('Error for watch.spectrum.com:', e)
       }
