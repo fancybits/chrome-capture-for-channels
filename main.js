@@ -114,7 +114,7 @@ const getCurrentBrowser = async () => {
   if (!currentBrowser || !currentBrowser.isConnected()) {
     currentBrowser = await launch(
       {
-        launch: opts => {
+        launch: async opts => {
           if (process.env.DOCKER) {
             opts.args = opts.args.concat([
               '--use-gl=angle',
@@ -127,7 +127,18 @@ const getCurrentBrowser = async () => {
             ])
           }
           console.log('Launching Browser, Opts', opts)
-          return puppeteerLaunch(opts)
+
+          // puppeteer-core doesn't wait for enableExtensions to finish loading, so
+          // puppeteer-stream could open its extension page too early and fail with
+          // ERR_BLOCKED_BY_CLIENT. Load the extensions here and wait for them.
+          const browser = await puppeteerLaunch({...opts, enableExtensions: true})
+          try {
+            await Promise.all(opts.enableExtensions.map(extension => browser.installExtension(extension)))
+          } catch (e) {
+            await browser.close().catch(() => {})
+            throw e
+          }
+          return browser
         },
       },
       {
