@@ -1,0 +1,97 @@
+diff --git a/dist/PuppeteerStream.js b/dist/PuppeteerStream.js
+index dffde32f3d492782c3fd281b3895ab68837c10b7..0754a96b9f6385659e6dd71dcf090e80de6872f6 100644
+--- a/dist/PuppeteerStream.js
++++ b/dist/PuppeteerStream.js
+@@ -171,6 +171,23 @@ function unlock() {
+     else
+         mutex = false;
+ }
++// Run fn while holding the lock. Always releases it, even if fn fails or stalls.
++async function withLock(fn) {
++    await lock();
++    let timer;
++    try {
++        return await Promise.race([
++            fn(),
++            new Promise((_, reject) => {
++                timer = setTimeout(() => reject(new Error("tab capture timed out after 15s")), 15000);
++            }),
++        ]);
++    }
++    finally {
++        clearTimeout(timer);
++        unlock();
++    }
++}
+ async function getStream(page, opts) {
+     var _a;
+     if (!opts.audio && !opts.video)
+@@ -187,15 +204,15 @@ async function getStream(page, opts) {
+     const extension = await getExtensionPage(page.browser());
+     const highWaterMarkMB = ((_a = opts.streamConfig) === null || _a === void 0 ? void 0 : _a.highWaterMarkMB) || 8;
+     const index = currentIndex++;
+-    await lock();
+-    await page.bringToFront();
+-    const [tab] = await extension.evaluate(async (x) => {
+-        // @ts-ignore
+-        return chrome.tabs.query(x);
+-    }, opts.tabQuery || {
+-        active: true,
++    const [tab] = await withLock(async () => {
++        await page.bringToFront();
++        return extension.evaluate(async (x) => {
++            // @ts-ignore
++            return chrome.tabs.query(x);
++        }, opts.tabQuery || {
++            active: true,
++        });
+     });
+-    unlock();
+     if (!tab)
+         throw new Error("Cannot find tab, try providing your own tabQuery to getStream options");
+     const stream = new stream_1.Transform({
+@@ -233,22 +250,28 @@ async function getStream(page, opts) {
+         stream.on("close", close);
+     }
+     (await exports.wss).on("connection", onConnection);
+-    await lock();
+-    await page.bringToFront();
+-    await assertExtensionLoaded(extension, retryPolicy);
+-    // Invoke extension via keyboard command to grant activeTab (Ctrl/Command+Shift+Y)
+-    const isMac = process.platform === 'darwin';
+-    await page.keyboard.down(isMac ? 'Meta' : 'Control');
+-    await page.keyboard.down('Shift');
+-    await page.keyboard.press('KeyY');
+-    await page.keyboard.up('Shift');
+-    await page.keyboard.up(isMac ? 'Meta' : 'Control');
+-    // Small delay to let Chrome register the invocation
+-    await new Promise((r) => setTimeout(r, 100));
+-    await extension.evaluate(
+-    // @ts-ignore
+-    (settings) => START_RECORDING(settings), Object.assign(Object.assign({}, opts), { index, tabId: tab.id }));
+-    unlock();
++    try {
++        await withLock(async () => {
++            await page.bringToFront();
++            await assertExtensionLoaded(extension, retryPolicy);
++            // Invoke extension via keyboard command to grant activeTab (Ctrl/Command+Shift+Y)
++            const isMac = process.platform === 'darwin';
++            await page.keyboard.down(isMac ? 'Meta' : 'Control');
++            await page.keyboard.down('Shift');
++            await page.keyboard.press('KeyY');
++            await page.keyboard.up('Shift');
++            await page.keyboard.up(isMac ? 'Meta' : 'Control');
++            // Small delay to let Chrome register the invocation
++            await new Promise((r) => setTimeout(r, 100));
++            await extension.evaluate(
++            // @ts-ignore
++            (settings) => START_RECORDING(settings), Object.assign(Object.assign({}, opts), { index, tabId: tab.id }));
++        });
++    }
++    catch (e) {
++        (await exports.wss).off("connection", onConnection);
++        throw e;
++    }
+     return stream;
+ }
+ exports.getStream = getStream;

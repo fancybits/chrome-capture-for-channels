@@ -12,6 +12,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "puppeteer-stream@3.0.21": "patches/puppeteer-stream@3.0.21.patch",
+  },
   "overrides": {
     "puppeteer-core": "^24.16.2",
   },
